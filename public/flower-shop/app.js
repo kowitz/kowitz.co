@@ -1,15 +1,17 @@
 /*
- * Larkspur OrderDesk: a deliberately enterprise-y fake internal tool.
+ * Entwife OrderDesk: a deliberately enterprise-y fake internal tool for a fake florist.
  * Plain ES modules, no build step. Everything is client-side and fake.
  *
  * Routes (hash based so every screen is deep-linkable):
  *   #/lookup?by=order|email&match=exact|begins|contains&q=...
+ *   #/customers?name=&tier=&flag=&acct=&sort=&dir=
  *   #/orders?no=&cust=&rcpt=&sts=&pmt=&svc=&rgn=&from=&to=&sort=&dir=&page=&size=
  *   #/customer/C-10231?tab=general|orders|payment|addresses|notes
- *   #/order/LF-107085?tab=general|items|delivery|billing|shipment|history
- *   #/order/LF-107085/track
+ *   #/order/EF-108134?tab=general|items|delivery|billing|shipment|history
+ *   #/order/EF-108134/track
  *   #/tracking
  *   #/refunds
+ *   #/training
  */
 
 import {
@@ -25,20 +27,25 @@ import {
   SUPERVISOR_CODE,
   SUPERVISOR_THRESHOLD,
   DATA_NOW,
+  SCENARIOS,
 } from '/flower-shop/data.js';
 
-const APP = 'Larkspur OrderDesk';
+const APP = 'Entwife OrderDesk';
+const COMPANY = 'Entwife Floral Co.';
 const VALID_USER = 'admin';
 const VALID_PASS = 'password';
-const DOMAIN_DEFAULT = 'LARKSPUR';
+const DOMAIN_DEFAULT = 'ENTWIFE';
 const SERVER = 'HOBBITON-01';
 const KEYS = {
-  session: 'orderdesk.session.v2',
-  refunds: 'orderdesk.refunds.v2',
-  prefs: 'orderdesk.prefs.v2',
-  recent: 'orderdesk.recent.v2',
+  session: 'orderdesk.session.v3',
+  refunds: 'orderdesk.refunds.v3',
+  prefs: 'orderdesk.prefs.v3',
+  recent: 'orderdesk.recent.v3',
 };
-const TIERS = { GLD: 'Petal Club Gold', SLV: 'Petal Club Silver', STD: 'Standard' };
+const TIERS = { GLD: 'Elanor Club Gold', SLV: 'Elanor Club Silver', STD: 'Standard' };
+// Fulfillment status groupings used by queues, filters and counts.
+const ATTN_CODES = ['EXC', 'HLD', 'DLY', 'RTS'];
+const CLOSED_STATUSES = ['Delivered', 'Cancelled', 'Returned to Sender'];
 const FLAGS = {
   VIP: 'VIP — route escalations to a supervisor',
   WATCH: 'Refund watchlist',
@@ -53,6 +60,7 @@ const layer = document.getElementById('layer');
 const state = {
   sel: {},
   lastLookup: '#/lookup',
+  lastCustomerList: '#/lookup',
   lastRegister: '#/orders',
   minimized: false,
   maximized: false,
@@ -80,7 +88,7 @@ const addrHtml = (a, sep = '<br>') =>
 const cardLabel = (card) => `${card.brand} ending in ${card.last4}`;
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-function cardExpired(card, ref = new Date(2026, 11, 11)) {
+function cardExpired(card, ref = DATA_NOW) {
   const [mm, yy] = card.exp.split('/').map(Number);
   const end = new Date(2000 + yy, mm, 0, 23, 59);
   return end < ref;
@@ -88,8 +96,30 @@ function cardExpired(card, ref = new Date(2026, 11, 11)) {
 function cardExpiringSoon(card) {
   const [mm, yy] = card.exp.split('/').map(Number);
   const end = new Date(2000 + yy, mm, 0);
-  const ref = new Date(2026, 11, 11);
-  return !cardExpired(card) && end - ref < 1000 * 60 * 60 * 24 * 62;
+  return !cardExpired(card) && end - DATA_NOW < 1000 * 60 * 60 * 24 * 62;
+}
+
+// Delivery date wording depends on where the order is in its life.
+function estLabel(o) {
+  if (o.deliveredAt) return 'Delivered';
+  if (o.returnedAt) return 'Returned to sender';
+  if (o.status === 'Delayed') return 'Revised est. delivery';
+  if (o.status === 'Scheduled') return 'Scheduled delivery';
+  if (o.status === 'Delivery Exception' && o.estDelivery) return 'Redelivery';
+  return 'Est. delivery';
+}
+function estValue(o) {
+  if (o.deliveredAt) return fmtDT(o.deliveredAt);
+  if (o.returnedAt) return fmtDT(o.returnedAt);
+  if (!o.estDelivery) return o.status === 'Delivery Exception' ? 'Unknown (carrier claim open)' : '';
+  return fmtDay(o.estDelivery);
+}
+function problemNotice(o) {
+  if (o.status === 'Delayed') return notice('warn', `<b>Carrier delay:</b> ${esc(o.delay)} Revised estimate: <b>${esc(fmtDay(o.estDelivery))}</b> (originally ${esc(fmtDay(o.originalEst))}).`);
+  if (o.exception) return notice('error', `<b>Carrier exception:</b> ${esc(o.exception)}`);
+  if (o.rts) return notice('error', `<b>Returned to sender:</b> ${esc(o.rts)} Returned ${esc(fmtDate(o.returnedAt))}.`);
+  if (o.hold) return notice('error', `<b>On hold:</b> ${esc(o.hold)}`);
+  return '';
 }
 
 // ---------------------------------------------------------------------------
@@ -306,6 +336,10 @@ function parseRoute() {
   switch (parts[0]) {
     case 'orders':
       return { name: 'orders', q };
+    case 'customers':
+      return { name: 'customers', q };
+    case 'training':
+      return { name: 'training', q };
     case 'customer':
       return { name: 'customer', id: parts[1], q };
     case 'order':
@@ -340,8 +374,8 @@ function setQueryParam(key, value) {
 }
 
 const normalizeOrderId = (s) => {
-  const digits = String(s || '').toUpperCase().replace(/\s+/g, '').replace(/^#/, '').replace(/^LF-?/, '');
-  return /^\d{6}$/.test(digits) ? `LF-${digits}` : null;
+  const digits = String(s || '').toUpperCase().replace(/\s+/g, '').replace(/^#/, '').replace(/^EF-?/, '');
+  return /^\d{6}$/.test(digits) ? `EF-${digits}` : null;
 };
 
 // ---------------------------------------------------------------------------
@@ -361,12 +395,14 @@ function render() {
 
 const VIEWS = {
   lookup: lookupView,
+  customers: customersView,
   orders: ordersView,
   customer: customerView,
   order: orderView,
   track: orderView,
   tracking: trackingView,
   refunds: refundsView,
+  training: trainingView,
 };
 
 function renderDesktop(route, session) {
@@ -385,7 +421,7 @@ function renderDesktop(route, session) {
   app.innerHTML = `
     <div class="desktop">
       <div class="desk-icons">
-        <button class="desk-icon" data-action="restore-main" title="Restore Larkspur OrderDesk">${ICON.flower(32)}<span>OrderDesk</span></button>
+        <button class="desk-icon" data-action="restore-main" title="Restore ${esc(APP)}">${ICON.flower(32)}<span>OrderDesk</span></button>
         <button class="desk-icon" data-action="recycle">${ICON.bin(32)}<span>Recycle Bin</span></button>
       </div>
       <section id="main-window" class="window ${state.maximized ? 'maximized' : ''}" aria-label="${APP}" ${state.minimized ? 'hidden' : ''}>
@@ -428,7 +464,7 @@ function menubarHtml() {
 function upTarget(route, v) {
   if (route.name === 'track') return `#/order/${v.order?.id}?tab=shipment`;
   if (route.name === 'order' && v.order) return `#/customer/${v.order.customerId}?tab=orders`;
-  if (route.name === 'customer') return state.lastLookup;
+  if (route.name === 'customer') return state.lastCustomerList;
   return null;
 }
 
@@ -444,9 +480,10 @@ function toolbarHtml(route, v) {
     ${tb('tb-up', 'up', 'Up One Level', 'nav-up', !upTarget(route, v))}
     <span class="sep"></span>
     ${tb('tb-refresh', 'refresh', 'Refresh', 'refresh')}
-    ${tb('tb-props', 'props', 'Properties', 'properties', !(route.name === 'orders' || route.name === 'lookup' || route.name === 'refunds'))}
+    ${tb('tb-props', 'props', 'Properties', 'properties', !['orders', 'lookup', 'refunds', 'customers'].includes(route.name))}
     <span class="sep"></span>
     ${tb('tb-lookup', 'find', 'Customer Lookup', 'nav-lookup')}
+    ${tb('tb-directory', 'user', 'Customer Directory', 'nav-directory')}
     ${tb('tb-register', 'list', 'Order Register', 'nav-register')}
     <span class="sep"></span>
     ${tb('tb-track', 'truck', 'Track Shipment', 'track', !(o && o.tracking))}
@@ -467,8 +504,10 @@ function treeHtml(route, v) {
   if (route.name === 'order' || route.name === 'track') active = v.order ? `recent:${v.order.customerId}` : 'register';
   if (route.name === 'tracking') active = 'tracking';
   if (route.name === 'refunds') active = 'refunds';
+  if (route.name === 'customers') active = 'directory';
+  if (route.name === 'training') active = 'training';
 
-  const attn = ALL_ORDERS.filter((o) => ['Delivery Exception', 'On Hold'].includes(o.status)).length;
+  const attn = ALL_ORDERS.filter((o) => ATTN_CODES.includes(FULFILLMENT_STATUS[o.status].code)).length;
   const recent = recentIds().map((id) => CUSTOMERS_BY_ID.get(id)).filter(Boolean);
 
   const leaf = (key, label, icon, href, extra = '') =>
@@ -485,6 +524,7 @@ function treeHtml(route, v) {
       <ul role="group">
         ${branch('root', `OrderDesk (${SERVER})`, ICON.flower(16), `
           ${branch('care', 'Customer Care', ICON.folder(16), `
+            ${leaf('directory', `Customer Directory (${CUSTOMERS.length})`, ICON.user(16), '#/customers')}
             ${leaf('lookup', 'Customer Lookup', ICON.find(16), state.lastLookup)}
             ${branch('recent', `Recently Viewed (${recent.length})`, ICON.folder(16), recent.length ? recent.map((c) => leaf(`recent:${c.id}`, c.name, ICON.user(16), `#/customer/${c.id}`)).join('') : '<li class="tree-empty">(empty)</li>')}
           `)}
@@ -494,6 +534,7 @@ function treeHtml(route, v) {
           `)}
           ${branch('fulfillment', 'Fulfillment', ICON.folder(16), leaf('tracking', 'Shipment Tracking', ICON.truck(16), '#/tracking'))}
           ${branch('payments', 'Payments', ICON.folder(16), leaf('refunds', 'Refund Ledger', ICON.ledger(16), '#/refunds'))}
+          ${branch('kb', 'Knowledge Base', ICON.folder(16), leaf('training', 'Training Scenarios', ICON.help(16), '#/training'))}
           ${locked('reports', 'Reports')}
           ${locked('admin', 'Administration')}
         `)}
@@ -542,6 +583,7 @@ function lookupView(route) {
   const match = ['exact', 'begins', 'contains'].includes(route.q.match) ? route.q.match : 'exact';
   const q = route.q.q || '';
   state.lastLookup = location.hash && location.hash.startsWith('#/lookup') ? location.hash : '#/lookup';
+  state.lastCustomerList = state.lastLookup;
   const res = q ? runLookup(q, by, match) : { rows: [] };
   const matched = by === 'order' && res.rows[0]?.order;
 
@@ -597,7 +639,7 @@ function lookupView(route) {
             <button type="submit" class="default" id="lookup-search">Search</button>
             <button type="button" id="lookup-clear" data-action="lookup-clear">Clear</button>
           </div>
-          <div class="hint">${ICON.info(16)}<span>Order numbers use the format LF-nnnnnn. E-mail searches are exact unless <i>Match</i> is changed.</span></div>
+          <div class="hint">${ICON.info(16)}<span>Order numbers use the format EF-nnnnnn. E-mail searches are exact unless <i>Match</i> is changed. To browse every customer, use <a href="#/customers">Customer Directory</a>.</span></div>
         `)}
       </form>
       ${group('Search Results', `
@@ -629,7 +671,7 @@ function lookupView(route) {
           messageBox({
             icon: 'error',
             title: 'Customer Lookup',
-            message: [`"${value}" is not a valid order number.`, 'Order numbers use the format LF-nnnnnn (for example, LF-104233).'],
+            message: [`"${value}" is not a valid order number.`, 'Order numbers use the format EF-nnnnnn (for example, EF-104233).'],
           }).then(() => input.select());
           return;
         }
@@ -669,8 +711,8 @@ function orderMatches(o, f) {
   if (f.cust && !fold(o.customerName).includes(fold(f.cust.trim()))) return false;
   if (f.rcpt && !fold(o.recipient.name).includes(fold(f.rcpt.trim()))) return false;
   const fs = FULFILLMENT_STATUS[o.status].code;
-  if (f.sts === 'ATTN' && !['EXC', 'HLD'].includes(fs)) return false;
-  if (f.sts === 'OPEN' && ['DLV', 'CXL'].includes(fs)) return false;
+  if (f.sts === 'ATTN' && !ATTN_CODES.includes(fs)) return false;
+  if (f.sts === 'OPEN' && ['DLV', 'CXL', 'RTS'].includes(fs)) return false;
   if (f.sts && !['ATTN', 'OPEN'].includes(f.sts) && fs !== f.sts) return false;
   if (f.pmt && PAYMENT_STATUS[paymentStatus(o)].code !== f.pmt) return false;
   if (f.svc && SERVICES[o.serviceKind].code !== f.svc) return false;
@@ -716,7 +758,7 @@ function ordersView(route) {
 
   const opt = (val, label, cur) => `<option value="${val}" ${val === cur ? 'selected' : ''}>${esc(label)}</option>`;
   const stsOpts = [
-    opt('', '(All)', f.sts), opt('OPEN', '— Open (not delivered) —', f.sts), opt('ATTN', '— Exceptions & Holds —', f.sts),
+    opt('', '(All)', f.sts), opt('OPEN', '— Open (in progress) —', f.sts), opt('ATTN', '— Needs attention (DLY/EXC/RTS/HLD) —', f.sts),
     ...Object.entries(FULFILLMENT_STATUS).map(([name, m]) => opt(m.code, `${m.code} - ${name}`, f.sts)),
   ].join('');
   const pmtOpts = [opt('', '(All)', f.pmt), ...Object.entries(PAYMENT_STATUS).map(([name, m]) => opt(m.code, `${m.code} - ${name}`, f.pmt))].join('');
@@ -750,7 +792,7 @@ function ordersView(route) {
     status: total ? `Displaying records ${first}–${last} of ${total}` : 'No records match the current filter',
     count: plural(total, 'object'),
     html: `<div class="pane">
-      ${pageHead(preset ? ICON.queue(32) : ICON.list(32), title, preset ? 'Orders with a carrier exception or a hold that need attention.' : 'All orders on file. Enter filter criteria, then click <b>Apply Filter</b>. Click a column heading to sort.')}
+      ${pageHead(preset ? ICON.queue(32) : ICON.list(32), title, preset ? 'Orders that are delayed, have a carrier exception, were returned to sender, or are on hold.' : 'All orders on file. Enter filter criteria, then click <b>Apply Filter</b>. Click a column heading to sort.')}
       <form id="filter-form" autocomplete="off" novalidate>
         ${group('Filter Criteria', `
           <div class="filter-grid">
@@ -821,14 +863,173 @@ function ordersView(route) {
   };
 }
 
-function setRegisterParam(changes) {
+function setListParam(base, changes) {
   const [, query = ''] = location.hash.split('?');
   const p = new URLSearchParams(query);
   for (const [k, v] of Object.entries(changes)) {
     if (v === '' || v == null) p.delete(k);
     else p.set(k, v);
   }
-  go(`#/orders${p.toString() ? `?${p}` : ''}`);
+  go(`${base}${p.toString() ? `?${p}` : ''}`);
+}
+const setRegisterParam = (changes) => setListParam('#/orders', changes);
+
+// ---------------------------------------------------------------------------
+// View: Customer Directory (every customer; names and order numbers are links)
+// ---------------------------------------------------------------------------
+
+const openOrderCount = (c) => c.orders.filter((o) => !CLOSED_STATUSES.includes(o.status)).length;
+const lifetimeNet = (c) => c.orders.reduce((s, o) => s + totalsFor(o).net, 0);
+
+const CUSTOMER_SORTERS = {
+  id: (c) => c.id,
+  name: (c) => fold(c.name),
+  email: (c) => c.email,
+  rgn: (c) => c.address.region,
+  tier: (c) => c.tier,
+  acct: (c) => c.status,
+  orders: (c) => c.orders.length,
+  open: openOrderCount,
+  last: (c) => (c.orders[0] ? c.orders[0].placed.getTime() : 0),
+  ltv: lifetimeNet,
+};
+
+function customersView(route) {
+  const q = route.q;
+  const f = { name: q.name || '', tier: q.tier || '', flag: q.flag || '', acct: q.acct || '' };
+  const key = CUSTOMER_SORTERS[q.sort] ? q.sort : 'name';
+  const dir = q.dir === 'desc' ? 'desc' : 'asc';
+  state.lastCustomerList = location.hash && location.hash.startsWith('#/customers') ? location.hash : '#/customers';
+  const active = Object.values(f).filter(Boolean).length;
+  const n = fold(f.name.trim());
+  let list = CUSTOMERS.filter(
+    (c) =>
+      (!n || fold(c.name).includes(n) || fold(c.email).includes(n)) &&
+      (!f.tier || c.tier === f.tier) &&
+      (!f.flag || (f.flag === 'NONE' ? c.flags.length === 0 : c.flags.includes(f.flag))) &&
+      (!f.acct || (f.acct === 'SUSP' ? c.status !== 'Active' : c.status === 'Active')),
+  );
+  list = [...list].sort((a, b) => {
+    const x = CUSTOMER_SORTERS[key](a);
+    const y = CUSTOMER_SORTERS[key](b);
+    const r = x < y ? -1 : x > y ? 1 : 0;
+    return dir === 'asc' ? r : -r;
+  });
+
+  const opt = (val, label, cur) => `<option value="${val}" ${val === cur ? 'selected' : ''}>${esc(label)}</option>`;
+  const tierOpts = [opt('', '(All)', f.tier), ...Object.entries(TIERS).map(([k, v]) => opt(k, `${k} - ${v}`, f.tier))].join('');
+  const flagOpts = [opt('', '(All)', f.flag), ...Object.keys(FLAGS).map((k) => opt(k, `${k} - ${FLAGS[k]}`, f.flag)), opt('NONE', '(No flags)', f.flag)].join('');
+  const acctOpts = [opt('', '(All)', f.acct), opt('ACT', 'ACT - Active', f.acct), opt('SUSP', 'SUSP - Suspended', f.acct)].join('');
+
+  const cols = [
+    { key: 'id', label: 'Cust. ID' }, { key: 'name', label: 'Name' }, { key: 'email', label: 'E-mail' }, { key: 'rgn', label: 'Rgn' },
+    { key: 'tier', label: 'Tier' }, { label: 'Flags' }, { key: 'acct', label: 'Acct.' }, { key: 'orders', label: 'Orders', num: true },
+    { key: 'open', label: 'Open', num: true }, { key: 'last', label: 'Last Order' }, { key: 'ltv', label: 'Lifetime (net)', num: true },
+  ];
+  const rows = list.map((c) => {
+    const last = c.orders[0];
+    return {
+      id: c.id,
+      cells: [
+        `<span class="cell-ico">${ICON.user(16)}<a href="#/customer/${esc(c.id)}">${esc(c.id)}</a></span>`,
+        `<a href="#/customer/${esc(c.id)}">${esc(c.name)}</a>`,
+        esc(c.email),
+        esc(c.address.region),
+        esc(c.tier),
+        c.flags.map((fl) => `<span class="flag flag-${fl.toLowerCase()}" title="${esc(FLAGS[fl])}">${fl}</span>`).join(' '),
+        c.status === 'Active' ? 'ACT' : '<span class="text-red">SUSP</span>',
+        String(c.orders.length),
+        String(openOrderCount(c)),
+        last ? `<a href="#/order/${esc(last.id)}" class="mono">${esc(last.id)}</a> <span class="muted">${esc(fmtDate(last.placed))}</span>` : '',
+        esc(money(lifetimeNet(c))),
+      ],
+    };
+  });
+
+  return {
+    title: 'Customer Directory',
+    path: ['OrderDesk', 'Customer Care', 'Customer Directory'],
+    status: `${plural(rows.length, 'customer')} listed`,
+    count: plural(rows.length, 'object'),
+    html: `<div class="pane">
+      ${pageHead(ICON.user(32), 'Customer Directory', 'Every customer account on file. Click a name or order number to open it, or filter the list and click <b>Apply Filter</b>.')}
+      <form id="dir-form" autocomplete="off" novalidate>
+        ${group('Filter Criteria', `
+          <div class="filter-grid">
+            <label for="d-name">Name/E-mail:</label><input id="d-name" name="name" type="text" value="${esc(f.name)}" spellcheck="false" placeholder="contains...">
+            <label for="d-tier">Tier:</label><select id="d-tier" name="tier">${tierOpts}</select>
+            <label for="d-flag">Flag:</label><select id="d-flag" name="flag">${flagOpts}</select>
+            <label for="d-acct">Acct. Sts.:</label><select id="d-acct" name="acct">${acctOpts}</select>
+          </div>
+          <div class="button-row">
+            <button type="submit" class="default" id="d-apply">Apply Filter</button>
+            <button type="button" id="d-reset" data-action="filter-reset">Reset</button>
+            <span class="left-note filter-note">${active ? `Filter active: ${plural(active, 'criterion').replace('criterions', 'criteria')}` : 'Filter: (none)'}</span>
+          </div>
+        `)}
+      </form>
+      ${listView({ id: 'directory', columns: cols, rows, empty: 'No customers match the current filter criteria.', open: 'open-directory-row', sort: { key, dir }, label: 'Customers' })}
+      <div class="button-row">
+        <span class="left-note" id="directory-count">${esc(plural(rows.length, 'customer'))}</span>
+        <button type="button" id="directory-open" data-action="open-directory-row" data-requires="directory" ${state.sel.directory ? '' : 'disabled'}>Open Account</button>
+      </div>
+    </div>`,
+    after() {
+      const form = document.getElementById('dir-form');
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const data = Object.fromEntries(new FormData(form));
+        state.sel.directory = undefined;
+        go(`#/customers${qs({ ...data, sort: key === 'name' ? '' : key, dir: dir === 'asc' ? '' : dir })}`);
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// View: Training Scenarios (one sample order per situation)
+// ---------------------------------------------------------------------------
+
+function trainingView() {
+  const groups = [...new Set(SCENARIOS.map((s) => s.group))];
+  const cols = [{ label: 'Scenario' }, { label: 'Order No.' }, { label: 'Customer' }, { label: 'Fulf.' }, { label: 'Pmt.' }, { label: 'What to expect', wrap: true }];
+  const tables = groups
+    .map((g, i) => {
+      const rows = SCENARIOS.filter((s) => s.group === g).map((s) => {
+        const o = ORDERS.get(s.orderId);
+        const c = CUSTOMERS_BY_ID.get(s.customerId);
+        return {
+          id: o.id,
+          cells: [
+            esc(s.label),
+            `<span class="cell-ico">${ICON.order(16)}<a href="#/order/${esc(o.id)}" class="mono">${esc(o.id)}</a></span>`,
+            `<a href="#/customer/${esc(c.id)}">${esc(c.name)}</a>`,
+            statusTag('f', o.status),
+            statusTag('p', paymentStatus(o)),
+            esc(s.expect),
+          ],
+        };
+      });
+      return group(g, listView({ id: `scenarios-${i}`, columns: cols, rows, open: 'open-scenario-row', label: g }));
+    })
+    .join('');
+  return {
+    title: 'Training Scenarios',
+    path: ['OrderDesk', 'Knowledge Base', 'Training Scenarios'],
+    status: `${plural(SCENARIOS.length, 'scenario')}`,
+    count: plural(SCENARIOS.length, 'object'),
+    html: `<div class="pane">
+      ${pageHead(ICON.help(32), 'Training Scenarios', 'Sample orders for new Customer Care staff, one for each situation you will meet. Click an order number or customer to open it.')}
+      ${notice('info', 'This is a training environment. Dates are relative to today, so estimates and delivery dates move with the calendar. Order numbers, customers and amounts never change.')}
+      ${tables}
+      ${group('Knowledge Base Articles', `<dl class="help-list kb-list">
+        <dt>KB-0042: Why can’t we just ship it by Eagle?</dt><dd>The Great Eagles are not a contracted carrier. They do not accept consignments and will not discuss it. Please stop asking them.</dd>
+        <dt>KB-0007: A customer says he is an Ent</dt><dd>Be patient and do not be hasty. Do not speculate about where the Entwives went. We do not know either.</dd>
+        <dt>KB-0011: A wizard says his delivery is late</dt><dd>A wizard is never late, nor is he early. Do not offer late-delivery credits (R02) to wizards.</dd>
+        <dt>KB-0013: Orders for Mordor</dt><dd>One does not simply deliver into Mordor. These orders are held as outside the service area, and payment is never captured.</dd>
+      </dl>`)}
+    </div>`,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -848,7 +1049,7 @@ function customerView(route) {
   ];
   const tab = tabs.some((t) => t.key === route.q.tab) ? route.q.tab : 'general';
   const lifetime = c.orders.reduce((s, o) => s + totalsFor(o).net, 0);
-  const open = c.orders.filter((o) => !['Delivered', 'Cancelled'].includes(o.status)).length;
+  const open = c.orders.filter((o) => !CLOSED_STATUSES.includes(o.status)).length;
   const last = c.orders[0];
 
   const banners = [];
@@ -1020,11 +1221,11 @@ function orderView(route) {
         ['Payment', statusLong('p', pay)],
         ['Service', `${svc.code} — ${esc(o.service)}`],
         ['Tracking No.', o.tracking ? `<span class="mono selectable" id="general-tracking">${esc(o.tracking)}</span>` : '<span class="muted">Not yet assigned</span>'],
-        o.deliveredAt ? ['Delivered', esc(fmtDT(o.deliveredAt))] : o.estDelivery ? ['Est. delivery', esc(fmtDay(o.estDelivery))] : null,
+        estValue(o) ? [estLabel(o), `<span id="general-est">${esc(estValue(o))}</span>`] : null,
+        o.originalEst ? ['Original estimate', esc(fmtDay(o.originalEst))] : null,
       ]))}
     </div>
-    ${o.exception ? notice('error', `<b>Carrier exception:</b> ${esc(o.exception)}`) : ''}
-    ${o.status === 'On Hold' ? notice('error', '<b>On hold:</b> account flagged for fraud review (RiskOps case RK-20194). Fulfillment suspended.') : ''}
+    ${problemNotice(o)}
     ${o.chargeback ? notice('error', `<b>Chargeback:</b> ${esc(money(o.chargeback.amount))} disputed on ${esc(fmtDate(o.chargeback.at))} — reason ${esc(o.chargeback.code)} (${esc(o.chargeback.reason)}). Case ${esc(o.chargeback.case)}.`) : ''}
     ${group('Totals', props([
       ['Order total', esc(money(t.total))],
@@ -1058,7 +1259,7 @@ function orderView(route) {
       ]))}
       ${group('Delivery Options', props([
         ['Service', `${svc.code} — ${esc(o.service)}`],
-        ['Requested date', esc(fmtDay(o.estDelivery || o.placed))],
+        ['Requested date', esc(fmtDay(o.requested || o.originalEst || o.estDelivery || o.placed))],
         ['Instructions', esc(o.instructions)],
         ['Occasion', esc(o.occasion)],
       ]))}
@@ -1091,23 +1292,23 @@ function orderView(route) {
       </div>`)}`;
   } else if (tab === 'shipment') {
     panel = o.tracking
-      ? `<div class="grid-2">
+      ? `${problemNotice(o)}<div class="grid-2">
         ${group('Carrier', props([
           ['Carrier', esc(o.carrier)],
           ['Service', esc(o.service)],
           ['Tracking No.', `<span class="mono selectable" id="shipment-tracking">${esc(o.tracking)}</span>`],
           ['Package', `Chilled box, 1 of 1 · ${esc(o.weight)}`],
-          ['Ship from', 'Larkspur Studio, Hobbiton, SH'],
+          ['Ship from', 'Hobbiton Studio, Bagshot Row, SH'],
         ]))}
         ${group('Progress', props([
           ['Status', statusLong('f', o.status)],
           ['Last scan', lastScan ? `${esc(fmtDT(lastScan.at))} — ${esc(lastScan.loc)}` : ''],
           ['Activity', lastScan ? esc(lastScan.text) : ''],
-          o.deliveredAt ? ['Delivered', esc(fmtDT(o.deliveredAt))] : ['Est. delivery', esc(fmtDay(o.estDelivery))],
+          [estLabel(o), esc(estValue(o))],
         ]))}
       </div>
       <div class="button-row">${trackBtn('track-btn')}</div>`
-      : `${notice('info', o.status === 'Cancelled' ? 'This order was cancelled before shipping. No shipment exists.' : o.status === 'On Hold' ? 'Fulfillment is suspended. No shipment has been created.' : `This order has not shipped yet. It is scheduled for delivery on <b>${esc(fmtDay(o.estDelivery))}</b>. A tracking number is assigned at dispatch.`)}
+      : `${notice('info', o.status === 'Cancelled' ? 'This order was cancelled before shipping. No shipment exists.' : o.status === 'On Hold' ? `Fulfillment is suspended. No shipment has been created. ${esc(o.hold || '')}` : o.status === 'Scheduled' ? `This is a future-dated order. It is scheduled for delivery on <b>${esc(fmtDay(o.requested))}</b>. Design starts the day before; a tracking number is assigned at dispatch.` : `This order has not shipped yet. It is scheduled for delivery on <b>${esc(fmtDay(o.estDelivery))}</b>. A tracking number is assigned at dispatch.`)}
       <div class="button-row">${trackBtn('track-btn')}</div>`;
   } else {
     const rows = historyFor(o).map((h, i) => ({ id: `h-${i}`, cells: [esc(fmtDT(h.at)), esc(h.text), esc(h.user)] }));
@@ -1146,7 +1347,7 @@ function findByTracking(value) {
 }
 
 function trackingView() {
-  const active = ALL_ORDERS.filter((o) => ['In Transit', 'Out for Delivery', 'Delivery Exception'].includes(o.status));
+  const active = ALL_ORDERS.filter((o) => ['In Transit', 'Out for Delivery', 'Delayed', 'Delivery Exception'].includes(o.status));
   const rows = active.map((o) => {
     const last = o.trackingEvents[o.trackingEvents.length - 1];
     return {
@@ -1159,7 +1360,7 @@ function trackingView() {
         statusTag('f', o.status),
         esc(last ? fmtDT(last.at) : ''),
         esc(last ? last.loc : ''),
-        esc(fmtDay(o.estDelivery)),
+        o.estDelivery ? esc(fmtDay(o.estDelivery)) : '<span class="muted">Unknown</span>',
       ],
     };
   });
@@ -1172,7 +1373,7 @@ function trackingView() {
       ${pageHead(ICON.truck(32), 'Shipment Tracking', 'Look up a shipment by tracking number, or select an active shipment below.')}
       <form id="track-form" autocomplete="off" novalidate>
         ${group('Track by Number', `<div class="crit-grid">
-          <label for="track-q">Tracking No.:</label><input id="track-q" type="text" spellcheck="false" placeholder="LKF-nnnnnnnn or SWL nnnn nnnn nnnn">
+          <label for="track-q">Tracking No.:</label><input id="track-q" type="text" spellcheck="false" placeholder="BPF-nnnnnnnn, SFX nnnn nnnn nnnn or ENT-HOOM-nnnnnn">
         </div>
         <div class="button-row"><button type="submit" class="default" id="track-go">Track</button></div>`)}
       </form>
@@ -1261,16 +1462,19 @@ function openTracking(o) {
     return;
   }
   const svc = SERVICES[o.serviceKind];
-  const stageMap = { 'In Transit': 2, 'Out for Delivery': 3, 'Delivery Exception': 3, Delivered: 4 };
+  const stageMap = { 'In Transit': 2, 'Out for Delivery': 3, 'Delivery Exception': 3, 'Returned to Sender': 3, Delayed: 2, Delivered: 4 };
   let stage = stageMap[o.status] ?? 0;
-  if (o.status === 'In Transit') stage = Math.max(...o.trackingEvents.map((e) => e.stage), 0);
-  const exception = o.status === 'Delivery Exception';
+  if (['In Transit', 'Delayed', 'Delivery Exception'].includes(o.status)) stage = Math.max(...o.trackingEvents.map((e) => e.stage), 0);
+  const exception = ['Delivery Exception', 'Delayed', 'Returned to Sender'].includes(o.status);
   const pct = Math.round((stage / (svc.steps.length - 1)) * 100);
   const events = [...o.trackingEvents].sort((a, b) => b.at - a.at);
-  const headline = o.status === 'Delivered' ? 'Delivered' : exception ? 'Delivery Exception' : o.status;
-  const est = o.deliveredAt
-    ? `Delivered ${fmtDay(o.deliveredAt)} at ${fmtTime(o.deliveredAt)}`
-    : `${exception ? 'Rescheduled delivery' : 'Estimated delivery'}: ${fmtDay(o.estDelivery)} by ${fmtTime(o.estDelivery)}`;
+  const headline = o.status;
+  let est;
+  if (o.deliveredAt) est = `Delivered ${fmtDay(o.deliveredAt)} at ${fmtTime(o.deliveredAt)}`;
+  else if (o.returnedAt) est = `Returned to sender ${fmtDay(o.returnedAt)} at ${fmtTime(o.returnedAt)}`;
+  else if (!o.estDelivery) est = 'Estimated delivery: Unknown (carrier claim open)';
+  else if (o.status === 'Delayed') est = `Revised delivery estimate: ${fmtDay(o.estDelivery)} (originally ${fmtDay(o.originalEst)})`;
+  else est = `${o.status === 'Delivery Exception' ? 'Rescheduled delivery' : 'Estimated delivery'}: ${fmtDay(o.estDelivery)} by ${fmtTime(o.estDelivery)}`;
   const rows = events.map((e, i) => ({
     id: `ev-${i}`,
     cells: [esc(fmtDate(e.at)), esc(fmtTime(e.at)), esc(e.loc), e.exception ? `<span class="text-red">${esc(e.text)}</span>` : esc(e.text)],
@@ -1291,7 +1495,7 @@ function openTracking(o) {
         .map((s, i) => `<div class="step ${i < stage ? 'done' : ''} ${i === stage ? (exception ? 'exception' : 'current') : ''}">${esc(s)}</div>`)
         .join('')}</div>
       <div class="progress" role="progressbar" aria-label="Shipment progress" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill" style="width:${pct}%"></div></div>
-      ${exception ? notice('error', esc(o.exception)) : ''}
+      ${exception ? notice(o.status === 'Delayed' ? 'warn' : 'error', esc(o.exception || o.delay || o.rts)) : ''}
       <div class="grid-2">
         ${group('Shipment', props([
           ['Tracking No.', `<span class="mono selectable" id="tracking-number">${esc(o.tracking)}</span>`],
@@ -1303,7 +1507,7 @@ function openTracking(o) {
         ${group('Delivery', props([
           ['Recipient', esc(o.recipient.name)],
           ['Instructions', esc(o.instructions)],
-          o.deliveredAt ? ['Proof of delivery', esc(o.trackingEvents[o.trackingEvents.length - 1].text.replace(/^Delivered — /, ''))] : ['Est. delivery', esc(fmtDay(o.estDelivery))],
+          o.deliveredAt ? ['Proof of delivery', esc(o.trackingEvents[o.trackingEvents.length - 1].text.replace(/^Delivered — /, ''))] : [estLabel(o), esc(estValue(o))],
         ]))}
       </div>
       ${group('Travel History', listView({ id: 'tracking-events', columns: [{ label: 'Date' }, { label: 'Time' }, { label: 'Location' }, { label: 'Activity', wrap: true }], rows, label: 'Travel history', maxHeight: 220 }))}
@@ -1558,7 +1762,7 @@ function openRefundWizard(o) {
       note: W.note.trim(),
       notify: W.notify,
       by: getSession()?.user || 'admin',
-      at: refundTimestamp(),
+      at: new Date(),
     };
     addRefund(o, ref);
     dlg.close('done');
@@ -1735,6 +1939,7 @@ function menuItems(key) {
     case 'file':
       return [
         { label: 'New Lookup', action: 'nav-lookup' },
+        { label: 'Customer Directory', action: 'nav-directory' },
         { label: 'Open Order...', action: 'open-order-dialog', accel: 'Ctrl+O' },
         '-',
         { label: 'Print...', action: 'print', accel: 'Ctrl+P' },
@@ -1773,6 +1978,7 @@ function menuItems(key) {
     case 'help':
       return [
         { label: 'Help Topics', action: 'help', accel: 'F1' },
+        { label: 'Training Scenarios', action: 'nav-training' },
         { label: 'Refund Policy...', action: 'refund-policy' },
         '-',
         { label: 'About OrderDesk...', action: 'about' },
@@ -1810,11 +2016,13 @@ function showStartMenu() {
   const m = document.createElement('div');
   m.className = 'start-menu';
   m.setAttribute('role', 'menu');
-  m.innerHTML = `<div class="side"><b>Larkspur</b> Workstation</div>
+  m.innerHTML = `<div class="side"><b>Entwife</b> Workstation</div>
     <div class="items">
       <button type="button" role="menuitem" data-action="restore-main">${ICON.flower(16)}<span>OrderDesk</span></button>
       <button type="button" role="menuitem" data-action="nav-lookup">${ICON.find(16)}<span>Customer Lookup</span></button>
+      <button type="button" role="menuitem" data-action="nav-directory">${ICON.user(16)}<span>Customer Directory</span></button>
       <button type="button" role="menuitem" data-action="nav-register">${ICON.list(16)}<span>Order Register</span></button>
+      <button type="button" role="menuitem" data-action="nav-training">${ICON.help(16)}<span>Training Scenarios</span></button>
       <hr>
       <button type="button" role="menuitem" data-action="motd">${ICON.info(16)}<span>Message of the Day</span></button>
       <button type="button" role="menuitem" data-action="help">${ICON.help(16)}<span>Help</span></button>
@@ -1853,6 +2061,14 @@ const actions = {
     state.minimized = false;
     go(state.lastRegister || '#/orders');
   },
+  'nav-directory': () => {
+    state.minimized = false;
+    go('#/customers');
+  },
+  'nav-training': () => {
+    state.minimized = false;
+    go('#/training');
+  },
   refresh: () => {
     state.status = 'Refreshed';
     render();
@@ -1862,9 +2078,12 @@ const actions = {
     if (r.name === 'lookup' && state.sel.results) go(`#/customer/${state.sel.results}`);
     else if (r.name === 'orders' && state.sel.register) go(`#/order/${state.sel.register}`);
     else if (r.name === 'refunds' && state.sel['refund-ledger']) actions['open-ledger-row']();
+    else if (r.name === 'customers' && state.sel.directory) go(`#/customer/${state.sel.directory}`);
     else messageBox({ icon: 'info', title: 'Properties', message: 'Select an item in the list first.' });
   },
   'open-account': () => state.sel.results && go(`#/customer/${state.sel.results}`),
+  'open-directory-row': () => state.sel.directory && go(`#/customer/${state.sel.directory}`),
+  'open-scenario-row': (tr) => tr?.dataset?.row && go(`#/order/${tr.dataset.row}`),
   'open-matched-order': (el) => go(`#/order/${el.dataset.order}`),
   'open-order': () => state.sel['cust-orders'] && go(`#/order/${state.sel['cust-orders']}`),
   'open-order-row': () => state.sel.register && go(`#/order/${state.sel.register}`),
@@ -1902,13 +2121,26 @@ const actions = {
   },
   tab: (el) => setQueryParam('tab', el.dataset.tab),
   sort: (el) => {
-    const f = readFilters(state.ctx.route.q);
     const key = el.dataset.key;
+    if (state.ctx.route.name === 'customers') {
+      const q = state.ctx.route.q;
+      const cur = q.sort || 'name';
+      const curDir = q.dir === 'desc' ? 'desc' : 'asc';
+      const dir = cur === key ? (curDir === 'asc' ? 'desc' : 'asc') : ['orders', 'open', 'last', 'ltv'].includes(key) ? 'desc' : 'asc';
+      setListParam('#/customers', { sort: key, dir });
+      return;
+    }
+    const f = readFilters(state.ctx.route.q);
     const dir = f.sort === key ? (f.dir === 'asc' ? 'desc' : 'asc') : key === 'placed' || key === 'total' ? 'desc' : 'asc';
     setRegisterParam({ sort: key, dir, page: 1 });
   },
   page: (el) => setRegisterParam({ page: el.dataset.page }),
   'filter-reset': () => {
+    if (state.ctx.route.name === 'customers') {
+      state.sel.directory = undefined;
+      go('#/customers');
+      return;
+    }
     state.sel.register = undefined;
     go(state.ctx.route.q.preset === 'exceptions' ? '#/orders?sts=ATTN&preset=exceptions' : '#/orders');
   },
@@ -1977,7 +2209,7 @@ const actions = {
   },
   legend: () => showLegend(),
   options: () =>
-    messageBox({ icon: 'error', title: 'Options', message: ['You do not have permission to change console options.', 'Options are managed by Group Policy (LARKSPUR\\OrderDesk-Users).'] }),
+    messageBox({ icon: 'error', title: 'Options', message: ['You do not have permission to change console options.', 'Options are managed by Group Policy (ENTWIFE\\OrderDesk-Users).'] }),
   motd: () => showMotd(),
   help: () => showHelp(),
   'refund-policy': () => showRefundPolicy(),
@@ -2000,7 +2232,7 @@ function openOrderDialog() {
     className: 'msgbox',
     html: `<form id="open-order-form" novalidate>
       <div class="msg">${ICON.order(32)}<div class="msg-text"><p>Type the order number you want to open.</p>
-        <div class="crit-grid"><label for="open-order-input">Order No.:</label><input id="open-order-input" type="text" spellcheck="false" placeholder="LF-nnnnnn"></div></div></div>
+        <div class="crit-grid"><label for="open-order-input">Order No.:</label><input id="open-order-input" type="text" spellcheck="false" placeholder="EF-nnnnnn"></div></div></div>
       <div class="button-row"><button type="submit" class="default">OK</button><button type="button" data-cancel>Cancel</button></div>
     </form>`,
   });
@@ -2026,12 +2258,14 @@ function showMotd() {
     width: 500,
     className: 'motd',
     html: `<div class="msg">${DLG_ICON.info}<div class="msg-text">
-        <p><b>Friday, December 11, 2026</b></p>
+        <p><b>${esc(DATA_NOW.toLocaleDateString('en-US', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }))}</b></p>
         <p>OrderDesk 4.0 Service Pack 2 has been installed on ${SERVER}. Report problems to the Help Desk (ext. 4357).</p>
         <ul class="motd-list">
-          <li>Swiftline Courier: expect delays to Gondor and Ithilien this week (road works at Osgiliath).</li>
-          <li>Larkspur Fleet drivers must call ahead before delivering to Bamfurlong Farm (dogs).</li>
-          <li>Supervisor refund authorization code for December: <b class="mono" id="motd-code">${SUPERVISOR_CODE}</b>. Required for refunds over ${money(SUPERVISOR_THRESHOLD)} and for accounts on the refund watchlist.</li>
+          <li>Shadowfax Express: routes over Caradhras and through Moria are disrupted. Carriers have issued revised estimates for affected orders.</li>
+          <li>Bill the Pony Fleet drivers must call ahead before delivering to Bamfurlong Farm (dogs).</li>
+          <li>Supervisor refund authorization code for ${esc(DATA_NOW.toLocaleDateString('en-US', { month: 'long' }))}: <b class="mono" id="motd-code">${SUPERVISOR_CODE}</b>. Required for refunds over ${money(SUPERVISOR_THRESHOLD)} and for accounts on the refund watchlist.</li>
+          <li>A walking tree has been reported near the North Farthing studio. If it asks about our founders, be polite and do not be hasty.</li>
+          <li>New staff: sample orders for every situation are listed under Knowledge Base &gt; Training Scenarios.</li>
           <li>Never read full card numbers aloud. Verify identity with name, e-mail and last four digits only.</li>
           <li>Reminder: second breakfast is not a scheduled break.</li>
         </ul>
@@ -2073,12 +2307,13 @@ function showHelp() {
     html: `<div class="help-body">
       <h3>${ICON.help(16)} Quick Reference</h3>
       <dl class="help-list">
-        <dt>Find a customer</dt><dd>Customer Care &gt; Customer Lookup. Search by order number (LF-nnnnnn) or e-mail address. Change <i>Match</i> to <i>Contains</i> for partial e-mail searches. Select a result and click <b>Open Account</b>, or double-click it.</dd>
+        <dt>Find a customer</dt><dd>Customer Care &gt; Customer Lookup. Search by order number (EF-nnnnnn) or e-mail address. Change <i>Match</i> to <i>Contains</i> for partial e-mail searches. Select a result and click <b>Open Account</b>, or double-click it. To browse everyone, use Customer Care &gt; Customer Directory.</dd>
         <dt>Browse all orders</dt><dd>Order Management &gt; Order Register. Enter criteria and click <b>Apply Filter</b>. Click a column heading to sort. Double-click a row to open the order.</dd>
         <dt>Order properties</dt><dd>Order details are split across the General, Line Items, Delivery, Billing, Shipment and History tabs.</dd>
         <dt>Track a shipment</dt><dd>Open the order's <b>Shipment</b> tab and click <b>Track Shipment...</b>, use Action &gt; Track Shipment, or go to Fulfillment &gt; Shipment Tracking.</dd>
         <dt>Issue a refund</dt><dd>Open the order's <b>Billing</b> tab and click <b>Issue Refund...</b>. See Help &gt; Refund Policy for requirements.</dd>
         <dt>Status codes</dt><dd>View &gt; Status Code Legend.</dd>
+        <dt>Sample orders</dt><dd>Knowledge Base &gt; Training Scenarios lists one order for each situation (delayed, returned, refunded, and so on).</dd>
       </dl></div>
       <div class="button-row end"><button type="button" class="default" id="help-ok">Close</button></div>`,
   });
@@ -2104,8 +2339,9 @@ function showAbout() {
     title: 'About OrderDesk',
     width: 420,
     html: `<div class="msg">${ICON.flower(48)}<div class="msg-text">
-        <p><b>Larkspur OrderDesk</b><br>Version 4.0 (Build 1381: Service Pack 2)<br>Copyright © 1996–2026 Larkspur Floral Co.</p>
-        <p>This product is licensed to:<br>Larkspur Floral Co. — Customer Care<br>Hobbiton, The Shire</p>
+        <p><b>${esc(APP)}</b><br>Version 4.0 (Build 1381: Service Pack 2)<br>Copyright © 1996–${DATA_NOW.getFullYear()} ${esc(COMPANY)}</p>
+        <p>This product is licensed to:<br>${esc(COMPANY)} — Customer Care<br>Hobbiton, The Shire</p>
+        <p class="muted">${esc(COMPANY)} was founded in the Second Age by Fimbrethil and associates. The founders’ current whereabouts are unknown. If you have any information, please contact Treebeard, Fangorn Forest.</p>
         <hr class="etched">
         <p class="muted">Physical memory available to OrderDesk: 65,024 KB<br>Modules: Customer Care, Orders, Fulfillment, Payments<br>Not licensed: Reporting, Store Credit</p>
       </div></div>
@@ -2150,21 +2386,21 @@ function showShutdown() {
 // ---------------------------------------------------------------------------
 
 function renderLogon() {
-  document.title = 'Logon - Larkspur OrderDesk';
+  document.title = `Logon - ${APP}`;
   app.innerHTML = `<div class="logon-screen">
     <div class="logon-wrap">
       <div class="window dialog logon" role="dialog" aria-labelledby="logon-title">
         <div class="titlebar"><span class="title-text" id="logon-title">Logon Information</span>
           <div class="title-buttons"><button type="button" data-action="logon-help" aria-label="Help" title="Help">${GLYPH.help}</button></div>
         </div>
-        <div class="logon-banner">${ICON.flower(48)}<div class="brand">Larkspur Floral Co.<small>ORDERDESK WORKSTATION · AUTHORIZED STAFF ONLY</small></div></div>
+        <div class="logon-banner">${ICON.flower(48)}<div class="brand">${esc(COMPANY)}<small>GARDENERS SINCE THE SECOND AGE · ORDERDESK WORKSTATION</small></div></div>
         <form id="logon-form" class="logon-body" autocomplete="off" novalidate>
           <div class="logon-key">${ICON.key(32)}<p>Enter a user name and password that is valid for this system.</p></div>
           <div class="form-grid logon-grid">
             <label for="logon-user"><u>U</u>ser name:</label><input id="logon-user" name="username" type="text" autocomplete="username" spellcheck="false">
             <label for="logon-pass"><u>P</u>assword:</label><input id="logon-pass" name="password" type="password" autocomplete="current-password">
             <label for="logon-domain"><u>D</u>omain:</label>
-            <select id="logon-domain" name="domain"><option>LARKSPUR</option><option>LARKSPUR-BREE</option><option>HOBBITON-01 (this computer)</option></select>
+            <select id="logon-domain" name="domain"><option>ENTWIFE</option><option>ENTWIFE-BREE</option><option>HOBBITON-01 (this computer)</option></select>
           </div>
           <div class="button-row end">
             <button type="submit" class="default" id="logon-ok">OK</button>
@@ -2174,7 +2410,7 @@ function renderLogon() {
           </div>
         </form>
       </div>
-      <div class="legal-strip">This system is for the use of authorized Larkspur Floral Co. staff only. Activity is logged.</div>
+      <div class="legal-strip">This system is for the use of authorized ${esc(COMPANY)} staff only. Activity is logged. Ents: please do not ask staff where the founders are.</div>
     </div>
   </div>`;
   const form = document.getElementById('logon-form');
@@ -2235,14 +2471,6 @@ actions['logon-shutdown'] = () =>
 // ---------------------------------------------------------------------------
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// The sample data is frozen "as of" DATA_NOW. New refunds use the real clock unless
-// that would place them before the data's timeline (e.g. testing on an earlier date).
-function refundTimestamp() {
-  const now = new Date();
-  if (now > DATA_NOW) return now;
-  return new Date(DATA_NOW.getTime() + (now.getMinutes() * 60 + now.getSeconds()) * 1000);
-}
 
 function randomCode(n) {
   const cs = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
