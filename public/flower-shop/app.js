@@ -151,7 +151,13 @@ const store = {
   },
 };
 
-const getSession = () => store.get(KEYS.session, null, sessionStorage);
+// The sign-in is kept in localStorage, so it survives reloads, new tabs and browser
+// restarts until the user logs off.
+const getSession = () => store.get(KEYS.session, null);
+function clearSession() {
+  store.del(KEYS.session);
+  store.del(KEYS.recent, sessionStorage);
+}
 const getPrefs = () => ({ motd: true, statusBar: true, tree: true, pageSize: 25, ...store.get(KEYS.prefs, {}) });
 const setPref = (k, v) => store.set(KEYS.prefs, { ...store.get(KEYS.prefs, {}), [k]: v });
 
@@ -494,6 +500,7 @@ function toolbarHtml(route, v) {
     ${tb('tb-help', 'help', 'Help Topics', 'help')}
     <span class="spacer"></span>
     <span class="tb-user">${ICON.key(16)}<span>${esc(getSession()?.user || '')}@${esc(getSession()?.domain || DOMAIN_DEFAULT)}</span></span>
+    <button type="button" id="tb-logoff" class="tb-logoff" data-action="logoff" title="Log Off (sign out)" aria-label="Log off (sign out)">${ICON.lock(16)}<span>Log Off</span></button>
   </div>`;
 }
 
@@ -2369,8 +2376,7 @@ function showShutdown() {
     const choice = d.el.querySelector('input[name="sd"]:checked').value;
     d.close('yes');
     if (choice === 'shutdown') {
-      store.del(KEYS.session, sessionStorage);
-      store.del(KEYS.recent, sessionStorage);
+      clearSession();
       history.replaceState(null, '', location.pathname);
       app.innerHTML = `<div class="shutdown-screen"><div>It is now safe to turn off your computer.<br><button type="button" id="restart-btn">Restart</button></div></div>`;
       document.getElementById('restart-btn').addEventListener('click', () => render());
@@ -2394,7 +2400,7 @@ function renderLogon() {
           <div class="title-buttons"><button type="button" data-action="logon-help" aria-label="Help" title="Help">${GLYPH.help}</button></div>
         </div>
         <div class="logon-banner">${ICON.flower(48)}<div class="brand">${esc(COMPANY)}<small>GARDENERS SINCE THE SECOND AGE · ORDERDESK WORKSTATION</small></div></div>
-        <form id="logon-form" class="logon-body" autocomplete="off" novalidate>
+        <form id="logon-form" class="logon-body" novalidate>
           <div class="logon-key">${ICON.key(32)}<p>Enter a user name and password that is valid for this system.</p></div>
           <div class="form-grid logon-grid">
             <label for="logon-user"><u>U</u>ser name:</label><input id="logon-user" name="username" type="text" autocomplete="username" spellcheck="false">
@@ -2437,6 +2443,7 @@ function renderLogon() {
       return;
     }
     const domain = form.querySelector('#logon-domain').value.split(' ')[0];
+    saveLoginToBrowser(user.value.trim(), pass.value, domain);
     const d = openDialog({
       title: 'Logon',
       className: 'msgbox',
@@ -2445,16 +2452,27 @@ function renderLogon() {
     });
     await sleep(700);
     d.close();
-    store.set(KEYS.session, { user: VALID_USER, domain, at: new Date().toISOString() }, sessionStorage);
+    store.set(KEYS.session, { user: VALID_USER, domain, at: new Date().toISOString() });
     render();
     if (getPrefs().motd) showMotd();
   });
   user.focus();
 }
 
+// The page never navigates after logon, so ask the browser's password manager to save the
+// login explicitly where the Credential Management API exists (Chrome, Edge). Other browsers
+// detect the submitted form themselves, or not at all.
+function saveLoginToBrowser(id, password, domain) {
+  if (!window.PasswordCredential || !navigator.credentials) return;
+  try {
+    navigator.credentials.store(new PasswordCredential({ id, password, name: `${id}@${domain}` })).catch(() => {});
+  } catch {
+    /* not available in this context */
+  }
+}
+
 function logOff() {
-  store.del(KEYS.session, sessionStorage);
-  store.del(KEYS.recent, sessionStorage);
+  clearSession();
   state.minimized = false;
   state.sel = {};
   history.replaceState(null, '', location.pathname);
@@ -2613,6 +2631,10 @@ document.addEventListener('keydown', (e) => {
 // Keep the menu bar's dropdowns aligned if the window resizes.
 window.addEventListener('resize', () => closePopups());
 window.addEventListener('hashchange', render);
+// The session is shared across tabs: follow a logon or logoff made in another one.
+window.addEventListener('storage', (e) => {
+  if (e.key === KEYS.session && !e.newValue !== !e.oldValue) render();
+});
 
 setInterval(() => {
   const c = document.getElementById('clock');
