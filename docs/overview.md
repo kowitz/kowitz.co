@@ -71,3 +71,11 @@ Env vars live in the Netlify UI (or push them with `netlify env:import .env`). A
 - **New system-prompt content**: drop a file into `system-prompt/` with a numbered prefix. That's it.
 - **Tool use**: the Anthropic SDK handles this directly — pass a `tools` array in `messages.create`, handle `tool_use` content blocks, and post `tool_result` back in a follow-up message. LangSmith will trace the full loop automatically through `wrapSDK`.
 - **Richer telemetry**: wrap server-side helpers in `traceable()` from `langsmith/traceable` if you want spans around non-model work (e.g. tool execution, retrieval).
+
+## Hidden test apps
+
+`public/flower-shop/` is a standalone static app (plain HTML/CSS/ES modules, no React, no build step) used as a target for browser-automation testing. It's a fake Windows NT–style order desk for a flower shop with Lord of the Rings sample data. Vite copies it to `dist/flower-shop/` untouched, and deleting the folder removes it. It's not linked from the site and has `noindex`.
+
+- Sign in with `admin` / `password`. Sample lookups: order `LF-107085`, email `frodo.baggins@bagend.example`. The refund supervisor code is `MELLON` (shown in the logon message of the day).
+- All data is generated deterministically in `data.js`. Refunds issued in the app persist in the browser's `localStorage`. **File > Reset Sample Data** clears them.
+- `vite.config.ts` has a small dev-only plugin that serves `/flower-shop/index.html` for `/flower-shop` and `/flower-shop/`. Without it, the Vite dev server falls back to the main SPA. Netlify serves the directory index on its own in production.
