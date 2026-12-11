@@ -461,7 +461,14 @@ fieldset.group {
   padding: 6px 10px 10px;
   min-width: 0;
 }
-fieldset.group > legend { padding: 0 3px; margin-left: -2px; }
+/* The etched highlight is a box-shadow, which browsers don't cut around the legend
+   the way they cut the border, so the legend paints the panel face over the lines. */
+fieldset.group > legend {
+  position: relative;
+  padding: 0 3px;
+  margin-left: -2px;
+  background: var(--face);
+}
 
 .grid-2 {
   display: grid;
