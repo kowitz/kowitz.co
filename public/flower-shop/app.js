@@ -33,6 +33,7 @@ import {
 const APP = 'Entwife OrderDesk';
 const COMPANY = 'Entwife Floral Co.';
 const VALID_USER = 'admin';
+const GUEST_USER = 'guest';
 const VALID_PASS = 'password';
 const DOMAIN_DEFAULT = 'ENTWIFE';
 const SERVER = 'HOBBITON-01';
@@ -1889,10 +1890,10 @@ function makeDraggable(el, handle) {
   });
 }
 
-function messageBox({ title = 'OrderDesk', icon = 'info', message, buttons = ['OK'], defaultButton = 0 }) {
+function messageBox({ title = 'OrderDesk', icon = 'info', message, buttons = ['OK'], defaultButton = 0, cancelValue }) {
   return new Promise((resolve) => {
     const paras = (Array.isArray(message) ? message : [message]).filter(Boolean).map((p) => `<p>${esc(p)}</p>`).join('');
-    const cancel = buttons.includes('Cancel') ? 'Cancel' : buttons.includes('No') ? 'No' : buttons[buttons.length - 1];
+    const cancel = cancelValue ?? (buttons.includes('Cancel') ? 'Cancel' : buttons.includes('No') ? 'No' : buttons[buttons.length - 1]);
     const d = openDialog({
       title,
       className: 'msgbox',
@@ -2442,21 +2443,27 @@ function renderLogon() {
       pass.focus();
       return;
     }
-    const domain = form.querySelector('#logon-domain').value.split(' ')[0];
+    const domain = selectedDomain();
     saveLoginToBrowser(user.value.trim(), pass.value, domain);
-    const d = openDialog({
-      title: 'Logon',
-      className: 'msgbox',
-      closable: false,
-      html: `<div class="msg">${ICON.computer(32)}<div class="msg-text"><p>Loading your personal settings...</p></div></div>`,
-    });
-    await sleep(700);
-    d.close();
-    store.set(KEYS.session, { user: VALID_USER, domain, at: new Date().toISOString() });
-    render();
-    if (getPrefs().motd) showMotd();
+    completeLogon(VALID_USER, domain);
   });
   user.focus();
+}
+
+const selectedDomain = () => document.getElementById('logon-domain')?.value.split(' ')[0] || DOMAIN_DEFAULT;
+
+async function completeLogon(user, domain) {
+  const d = openDialog({
+    title: 'Logon',
+    className: 'msgbox',
+    closable: false,
+    html: `<div class="msg">${ICON.computer(32)}<div class="msg-text"><p>Loading your personal settings...</p></div></div>`,
+  });
+  await sleep(700);
+  d.close();
+  store.set(KEYS.session, { user, domain, at: new Date().toISOString() });
+  render();
+  if (getPrefs().motd) showMotd();
 }
 
 // The page never navigates after logon, so ask the browser's password manager to save the
@@ -2479,8 +2486,20 @@ function logOff() {
   render();
 }
 
-actions['logon-help'] = () =>
-  messageBox({ icon: 'info', title: 'Logon Help', message: ['If you have forgotten your password, contact the Help Desk at ext. 4357.', 'Passwords expire every 30 days.'] });
+actions['logon-help'] = async () => {
+  const a = await messageBox({
+    icon: 'info',
+    title: 'Logon Help',
+    message: [
+      'If you have forgotten your password, contact the Help Desk at ext. 4357.',
+      'Passwords expire every 30 days.',
+      'No account? Choose Guest Sign In to enter without a user name or password. Speak, friend, and enter.',
+    ],
+    buttons: ['OK', 'Guest Sign In'],
+    cancelValue: 'OK',
+  });
+  if (a === 'Guest Sign In' && !getSession()) completeLogon(GUEST_USER, selectedDomain());
+};
 actions['logon-shutdown'] = () =>
   messageBox({ icon: 'error', title: 'Shut Down', message: 'You do not have permission to shut down this workstation before logging on.' });
 
