@@ -1,4 +1,4 @@
-/* Larkspur OrderDesk: a fake internal tool styled after mid-90s workstation UIs. */
+/* Entwife OrderDesk: a fake internal tool styled after mid-90s workstation UIs. */
 
 :root {
   --face: #c0c0c0;
@@ -510,6 +510,8 @@ dl.props dd .inline-btn { margin-left: 8px; }
 .dot.red { background: #e00000; }
 .dot.gray { background: #909090; }
 .dot.teal { background: #008080; }
+.dot.orange { background: #ff8c00; }
+.dot.purple { background: #8000a0; }
 
 .text-red { color: #a00000; }
 
@@ -556,6 +558,8 @@ dl.props dd .inline-btn { margin-left: 8px; }
 .listview tbody tr.selected td { background: var(--select); color: #fff; }
 .listview tbody tr.selected .muted { color: #dfdfdf; }
 .listview tbody tr.selected .text-red { color: #ffb0b0; }
+.listview a { color: #0000c0; }
+.listview tbody tr.selected a { color: #fff; }
 .listview .empty td { color: var(--shadow); padding: 14px 8px; white-space: normal; cursor: default; }
 .cell-ico { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
 .listview.selectable-rows tbody tr:not(.empty) { cursor: default; }
@@ -888,6 +892,8 @@ th.num .th-btn { flex-direction: row-reverse; }
 .help-body h3 { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; font-size: 13px; }
 .help-list dt { font-weight: bold; margin-top: 8px; }
 .help-list dd { margin: 2px 0 0 0; }
+.kb-list { margin: 0; }
+.kb-list dt:first-child { margin-top: 0; }
 
 label.opt.block { display: flex; margin: 4px 0; }
 label.opt.disabled { color: var(--shadow); }
